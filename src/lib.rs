@@ -7,7 +7,13 @@ pub mod wasm;
 pub mod generated;
 #[cfg(feature = "ffi")]
 pub mod ffi;
+#[cfg(feature = "python")]
+pub mod python;
 mod replay;
+#[cfg(feature = "ruby")]
+pub mod ruby;
+#[cfg(any(feature = "python", feature = "ruby"))]
+pub(crate) mod transport;
 #[cfg(feature = "models")]
 pub mod typed;
 use parsanol::parg::bindings_artifact::PargBindingsArtifact;
@@ -25,6 +31,7 @@ pub enum Error {
     NoFormula,
     MissingCapture(&'static str),
     InvalidWrappers(serde_json::Error),
+    Resource(&'static str),
 }
 impl From<PargError> for Error {
     fn from(e: PargError) -> Self {
@@ -39,6 +46,7 @@ impl fmt::Display for Error {
             Self::NoFormula => write!(f, "input has no formula"),
             Self::MissingCapture(s) => write!(f, "artifact lacks capture {s}"),
             Self::InvalidWrappers(e) => write!(f, "invalid wrapper table: {e}"),
+            Self::Resource(what) => write!(f, "engine resource unavailable: {what}"),
         }
     }
 }
@@ -76,6 +84,35 @@ impl Parsed {
     }
 }
 
+/// The parg walker recurses per repetition item, and both the parsed tree
+/// Value and its recursive Drop scale with it, so a long flat chain (the
+/// normalized grammar parses one as a repetition) can exhaust a host
+/// thread's machine stack before the grammar's recursion limit applies,
+/// and a stack overflow inside a magnus/PyO3 call aborts the host. Parse
+/// requests run on a dedicated thread with a large stack instead, and the
+/// host-facing transports build and drop their envelopes inside that
+/// task, the parsanol ruby-ffi `compile_program_on_big_stack` precedent.
+/// wasm has no thread support and runs inline on its managed stack.
+const BIG_STACK: usize = 256 * 1024 * 1024;
+
+pub(crate) fn parse_on_big_stack<T, F>(task: F) -> Result<T, Error>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    #[cfg(target_arch = "wasm32")]
+    return Ok(task());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::Builder::new()
+            .stack_size(BIG_STACK)
+            .spawn(task)
+            .map_err(|_| Error::Resource("cannot start the parse worker"))?
+            .join()
+            .map_err(|_| Error::Resource("the parse worker panicked"))
+    }
+}
+
 /// Reusable verified grammar and declared Rust bindings. Construction checks artifact checksums.
 pub struct Parser {
     artifact: PargArtifact,
@@ -107,6 +144,18 @@ impl Parser {
         self.parse_with_decimal(input, ".")
     }
     pub fn parse_with_decimal(&self, input: &str, decimal: &str) -> Result<Parsed, Error> {
+        let input = input.to_owned();
+        let decimal = decimal.to_owned();
+        parse_on_big_stack(move || {
+            Parser::new().and_then(|p| p.parse_with_decimal_inline(&input, &decimal))
+        })
+        .and_then(|parsed| parsed)
+    }
+    pub(crate) fn parse_with_decimal_inline(
+        &self,
+        input: &str,
+        decimal: &str,
+    ) -> Result<Parsed, Error> {
         self.parse_with_policy(
             input,
             decimal,
@@ -119,6 +168,18 @@ impl Parser {
         self.parse_legacy_with_decimal(input, ".")
     }
     pub fn parse_legacy_with_decimal(&self, input: &str, decimal: &str) -> Result<Parsed, Error> {
+        let input = input.to_owned();
+        let decimal = decimal.to_owned();
+        parse_on_big_stack(move || {
+            Parser::new().and_then(|p| p.parse_legacy_with_decimal_inline(&input, &decimal))
+        })
+        .and_then(|parsed| parsed)
+    }
+    pub(crate) fn parse_legacy_with_decimal_inline(
+        &self,
+        input: &str,
+        decimal: &str,
+    ) -> Result<Parsed, Error> {
         self.parse_with_policy(
             input,
             decimal,
