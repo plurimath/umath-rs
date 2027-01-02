@@ -22,8 +22,11 @@ default = []
 models = ["dep:serde", "dep:lutaml_rs"]
 ffi = ["models"]
 # Magnus bindings for the MRI extension tier (the umath gem's
-# ext/umath_native); the parse transport itself needs the models.
-ruby = ["models", "dep:magnus"]
+# ext/umath_native); the parse transport itself needs the models. rb-sys is
+# also enabled directly so the compiled stable-API fallback is available on
+# Ruby versions that rb-sys has no Rust stable-API implementation for yet
+# (Ruby 4.1); magnus declares rb-sys with default-features = false.
+ruby = ["models", "dep:magnus", "dep:rb-sys"]
 # PyO3 bindings for the CPython extension (umath-py's native
 # crate). The extension build skips linking libpython: the interpreter
 # provides it at load time.
@@ -34,6 +37,11 @@ wasm = ["models", "dep:wasm-bindgen"]
 [dependencies.magnus]
 version = "0.9.5"
 optional = true
+
+[dependencies.rb-sys]
+version = "0.9"
+optional = true
+features = ["stable-api-compiled-fallback"]
 
 [dependencies.pyo3]
 version = "0.29"
